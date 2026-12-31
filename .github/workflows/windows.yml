@@ -14,23 +14,34 @@ jobs:
         run: |
           gh release download v0.1.0 -R $env:GITHUB_REPOSITORY -p '*.zip'
           if ((Get-FileHash Faultline-Windows-x64.zip).Hash -ne 'b6508f42d64183f31c09e9bc91e022b073c355f525ecbd28f4bc71ceb0144364') { throw "Invalid download" }
-          Expand-Archive Faultline-Windows-x64.zip -DestinationPath 'Game Test'
+      - name: Unpack
+        run: 7z x Faultline-Windows-x64.zip '-oGame Test'
+      - name: Launch Windows app
+        shell: pwsh
+        run: |
           $env:FAULTLINE_QUERY='auto=crucible,verdance&general=12'
-          $p=Start-Process '.\Game Test\Faultline\Faultline.exe' -ArgumentList '--windowed','--mute-audio','--remote-debugging-port=9222','--use-angle=swiftshader','--enable-unsafe-swiftshader' -PassThru
+          $p=Start-Process '.\Game Test\Faultline\Faultline.exe' -ArgumentList '--windowed','--mute-audio','--remote-debugging-port=9222','--use-angle=swiftshader','--enable-unsafe-swiftshader' -PassThru -RedirectStandardError stderr.log
           @'
-          const timeout = setTimeout(()=>{throw Error('Game failed to start')},90000)
-          const puppeteer = require('puppeteer-core')
-          ;(async()=>{
-            const browser = await puppeteer.connect({browserURL:'http://127.0.0.1:9222'})
-            const page = (await browser.pages())[0] || await (await browser.waitForTarget(t=>t.type()==='page')).page()
-            page.on('pageerror',console.error)
-            await page.waitForFunction(()=>window.ready && window.game?.world?.tick>60,{timeout:80000})
-            console.log(await page.evaluate(()=>[navigator.platform,location.href,game.world.tick,game.world.players.map(p=>p.general)]))
-            await page.evaluate(()=>game.skip(300))
-            console.log('Skirmish advanced',await page.evaluate(()=>game.world.tick))
-            clearTimeout(timeout)
-            await browser.close()
-          })()
+          const end=setTimeout(()=>process.exit(1),100000)
+          async function test(){
+            const targets=await fetch('http://127.0.0.1:9222/json/list').then(r=>r.json())
+            const page=targets.find(t=>t.type==='page')
+            if (!page) throw Error('page not available')
+            console.log(page.url)
+            const ws=new WebSocket(page.webSocketDebuggerUrl)
+            ws.onopen=()=>ws.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{expression:`new Promise(resolve=>{
+              const check=()=>{ if(window.ready && window.game?.world.tick>30) {
+                game.skip(300); resolve([navigator.platform,game.world.tick,game.world.players.map(p=>p.general)])
+              } else requestAnimationFrame(check) };check()
+            })`,awaitPromise:true,returnByValue:true}}))
+            ws.onmessage=e=>{console.log(e.data);const v=JSON.parse(e.data).result?.result?.value;if(v?.[1]>300)process.exit(0)}
+            ws.onclose=()=>test().catch(retry)
+          }
+          const retry=()=>setTimeout(()=>test().catch(retry),500)
+          test().catch(retry)
           '@ | Set-Content check.cjs
-          npm install --no-save --ignore-scripts puppeteer-core@24
           node check.cjs
+          $result=$LASTEXITCODE
+          Get-Content stderr.log -Tail 20
+          Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
+          exit $result
